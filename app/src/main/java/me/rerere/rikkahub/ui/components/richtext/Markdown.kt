@@ -1,8 +1,11 @@
 package me.rerere.rikkahub.ui.components.richtext
 
 import android.content.ClipData
+import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -44,14 +47,18 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import androidx.core.net.toUri
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import me.rerere.hugeicons.HugeIcons
@@ -75,6 +82,7 @@ import me.rerere.bettertext.text.DrawnInline
 import me.rerere.bettertext.text.InlineAlign
 import me.rerere.bettertext.text.InlineMetrics
 import org.koin.compose.koinInject
+import java.io.File
 import kotlin.math.roundToInt
 import kotlin.time.Clock
 
@@ -212,6 +220,7 @@ fun MarkdownBlock(
         theme = theme,
         components = components,
         streaming = streaming,
+        onLinkClick = rememberWorkspaceLinkHandler(),
     )
 }
 
@@ -231,6 +240,74 @@ private fun rememberWorkspaceImageUrl(url: String): String? {
         value = workspaceRepository.resolveAbsoluteFile(workspaceId, path)?.absolutePath ?: url
     }
     return resolved
+}
+
+/**
+ * 处理正文链接的点击: `sandbox:/path` 和绑定工作区时的 `/path` 视为工作区内的绝对路径,
+ * 导出到 cache 后用系统应用打开; 其他链接交回默认 UriHandler。
+ * 打开失败时用 Toast 说明原因, 而不是点击无响应 (issue #2334)
+ */
+@Composable
+private fun rememberWorkspaceLinkHandler(): (String) -> Unit {
+    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+    val scope = rememberCoroutineScope()
+    val workspaceRepository: WorkspaceRepository = koinInject()
+    val workspaceId = LocalWorkspaceId.current
+    return remember(context, uriHandler, scope, workspaceRepository, workspaceId) {
+        val toast: (String) -> Unit = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+        val openWorkspaceFile: (String, String) -> Unit = { wsId, path ->
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val dir = File(context.cacheDir, "workspace_share").apply { mkdirs() }
+                    val target = File(dir, path.substringAfterLast('/').ifEmpty { "file" })
+                    // 本地 rootfs 直接复制; SSH 工作区走导出流
+                    val hostFile = workspaceRepository.resolveAbsoluteFile(wsId, path)
+                    if (hostFile != null) {
+                        hostFile.copyTo(target, overwrite = true)
+                    } else {
+                        workspaceRepository.exportAbsoluteFile(wsId, path, target.outputStream())
+                    }
+                    val contentUri = FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        target,
+                    )
+                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(
+                        target.extension.lowercase()
+                    ) ?: "*/*"
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(contentUri, mime)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    withContext(Dispatchers.Main) {
+                        runCatching { context.startActivity(Intent.createChooser(intent, null)) }
+                            .onFailure { toast("没有可以打开该文件的应用: .${target.extension}") }
+                    }
+                }.onFailure {
+                    withContext(Dispatchers.Main) { toast("文件不存在或无法导出: $path") }
+                }
+            }
+        }
+        val handler: (String) -> Unit = { url ->
+            val uri = url.toUri()
+            val isWorkspaceLink = uri.scheme == "sandbox" ||
+                    (workspaceId != null && url.startsWith("/") && !url.startsWith("//"))
+            if (!isWorkspaceLink) {
+                runCatching { uriHandler.openUri(url) }.onFailure { toast("无法打开链接: $url") }
+            } else if (workspaceId == null) {
+                toast("当前对话没有绑定工作区，无法打开 sandbox 文件")
+            } else {
+                val path = uri.path ?: url.removePrefix("sandbox:")
+                if (path.isEmpty() || !path.startsWith("/")) {
+                    toast("无法解析工作区文件路径: $url")
+                } else {
+                    openWorkspaceFile(workspaceId, path)
+                }
+            }
+        }
+        handler
+    }
 }
 
 // 搜索引用在正文里写作 [citation,域名](引用id)，渲染成可点击的角标
